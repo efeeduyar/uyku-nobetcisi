@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Uyku nöbetçisi</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#10233f;color:#eef4ff;text-align:center;padding:16px}
+body.alarm{background:#b3261e}
+video{width:100%;max-width:480px;border-radius:16px;transform:scaleX(-1);background:#000}
+h1{font-size:1.4rem}
+#durum{font-size:2rem;font-weight:700;margin:12px}
+button{font-size:1.2rem;padding:14px 32px;border:0;border-radius:40px;background:#ffd166;color:#10233f}
+label{display:block;margin:16px}
+input{width:80%;max-width:360px}
+</style>
+</head>
+<body>
+<h1>Uyku nöbetçisi</h1>
+<video id="v" playsinline muted></video>
+<div id="durum" role="status">Hazır</div>
+<button id="btn">Kamerayı başlat</button>
+<label>Gözler <b id="sn">5</b> saniye kapalıysa alarm çal<br><input id="sure" type="range" min="2" max="30" value="5"></label>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
+<script type="module">
+const $ = id => document.getElementById(id);
+const KUTUPHANE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+let model, goz, ses, kapaliBas = null, sonBip = 0;
+$('sure').oninput = e => $('sn').textContent = e.target.value;
+
+function bip() {
+  const o = ses.createOscillator();
+  o.type = 'square';
+  o.frequency.value = 900;
+  o.connect(ses.destination);
+  o.start();
+  o.stop(ses.currentTime + 0.3);
+}
+
+$('btn').onclick = async () => {
+  $('btn').disabled = true;
+  $('durum').textContent = 'Yükleniyor…';
+  ses = new (window.AudioContext || window.webkitAudioContext)();
+  ses.resume();
+  try {
+    $('v').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+    await $('v').play();
+    const { FaceLandmarker, FilesetResolver } = await import(KUTUPHANE + '/vision_bundle.mjs');
+    model = await FaceLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(KUTUPHANE + '/wasm'), {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task' },
+      runningMode: 'VIDEO'
+    });
+    ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/';
+    goz = await ort.InferenceSession.create('goz.onnx');
+    navigator.wakeLock?.request('screen').catch(() => {});
+    $('btn').hidden = true;
+    dongu();
+  } catch (e) {
+    $('durum').textContent = 'Açılamadı. Kamera iznini ve internetini kontrol edip sayfayı yenile.';
+    console.error(e);
+  }
+};
+
+const tuval = document.createElement('canvas');
+tuval.width = tuval.height = 64;
+const ciz = tuval.getContext('2d', { willReadFrequently: true });
+
+// Gözün iki köşesinden kare kesip kendi modeline sorar (1 = açık)
+async function acikMi(n, i, j) {
+  const w = $('v').videoWidth, h = $('v').videoHeight;
+  const boy = 1.5 * Math.hypot((n[i].x - n[j].x) * w, (n[i].y - n[j].y) * h);
+  ciz.drawImage($('v'), (n[i].x + n[j].x) / 2 * w - boy / 2, (n[i].y + n[j].y) / 2 * h - boy / 2, boy, boy, 0, 0, 64, 64);
+  const p = ciz.getImageData(0, 0, 64, 64).data;
+  const x = new Float32Array(4096);
+  for (let k = 0; k < 4096; k++) x[k] = (0.299 * p[4*k] + 0.587 * p[4*k+1] + 0.114 * p[4*k+2]) / 127.5 - 1;
+  const { y } = await goz.run({ x: new ort.Tensor('float32', x, [1, 1, 64, 64]) });
+  return 1 / (1 + Math.exp(-y.data[0]));
+}
+
+async function dongu() {
+  const simdi = performance.now();
+  const yuz = model.detectForVideo($('v'), simdi).faceLandmarks?.[0];
+  let alarm = false;
+  if (!yuz) {
+    kapaliBas = null;
+    $('durum').textContent = 'Yüzün görünmüyor';
+  } else {
+    const sag = await acikMi(yuz, 33, 133);
+    const sol = await acikMi(yuz, 362, 263);
+    const kapali = (sag + sol) / 2 < 0.5;
+    if (!kapali) {
+      kapaliBas = null;
+      $('durum').textContent = 'Uyanıksın';
+    } else {
+      kapaliBas ??= simdi;
+      const sure = (simdi - kapaliBas) / 1000;
+      alarm = sure >= $('sure').value;
+      $('durum').textContent = alarm ? 'UYUDUN, UYAN!' : 'Gözler kapalı: ' + sure.toFixed(0) + ' sn';
+    }
+  }
+  document.body.classList.toggle('alarm', alarm);
+  if (alarm && simdi - sonBip > 600) { bip(); sonBip = simdi; }
+  requestAnimationFrame(dongu);
+}
+</script>
+</body>
+</html>
