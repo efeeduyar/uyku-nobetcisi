@@ -12,6 +12,8 @@ h1{font-size:1.4rem}
 #durum{font-size:2rem;font-weight:700;margin:12px}
 button{font-size:1.2rem;padding:14px 32px;border:0;border-radius:40px;background:#ffd166;color:#10233f}
 label{display:block;margin:16px}
+#sayac{font-size:4rem;font-weight:800}
+progress{width:90%;max-width:420px;height:18px}
 input{width:80%;max-width:360px}
 </style>
 </head>
@@ -19,8 +21,15 @@ input{width:80%;max-width:360px}
 <h1>Uyku nöbetçisi</h1>
 <video id="v" playsinline muted></video>
 <div id="durum" role="status">Hazır</div>
+<div id="sayac">0.0 sn</div>
+<progress id="cubuk" max="1" value="0"></progress>
+<div id="yorgun">Yorgunluk: ölçülüyor…</div>
+<div id="esneme">Esneme: 0</div>
 <button id="btn">Kamerayı başlat</button>
-<label>Gözler <b id="sn">5</b> saniye kapalıysa alarm çal<br><input id="sure" type="range" min="2" max="30" value="5"></label>
+<button id="ayar" hidden>Gözüme göre ayarla</button>
+<label>Gözler <b id="sn">3</b> saniye kapalıysa alarm çal<br><input id="sure" type="range" min="2" max="30" value="3"></label>
+<div id="rapor">Uyuma sayısı: 0</div>
+<ul id="liste" style="list-style:none;padding:0"></ul>
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
 <script type="module">
 const $ = id => document.getElementById(id);
@@ -54,6 +63,7 @@ $('btn').onclick = async () => {
     goz = await ort.InferenceSession.create('goz.onnx');
     navigator.wakeLock?.request('screen').catch(() => {});
     $('btn').hidden = true;
+    $('ayar').hidden = false;
     dongu();
   } catch (e) {
     $('durum').textContent = 'Açılamadı. Kamera iznini ve internetini kontrol edip sayfayı yenile.';
@@ -77,6 +87,55 @@ async function acikMi(n, i, j) {
   return 1 / (1 + Math.exp(-y.data[0]));
 }
 
+let kayit = [], onceki = 0, agizBas = null, sayildi = false, esnemeler = 0, sonUyari = 0;
+
+// Son 60 saniyede gözlerin kapalı kaldığı süre oranı (PERCLOS)
+function yorgunluk(simdi, kapali) {
+  const dt = Math.min(simdi - (onceki || simdi), 500);
+  onceki = simdi;
+  kayit.push([simdi, dt, kapali]);
+  while (simdi - kayit[0][0] > 60000) kayit.shift();
+  const toplam = kayit.reduce((t, k) => t + k[1], 0);
+  if (toplam < 30000) return;
+  const oran = kayit.reduce((t, k) => t + (k[2] ? k[1] : 0), 0) / toplam;
+  $('yorgun').textContent = 'Yorgunluk: %' + Math.round(oran * 100) + (oran > 0.15 ? ' (mola ver!)' : '');
+  if (oran > 0.15 && simdi - sonUyari > 30000) { bip(); sonUyari = simdi; }
+}
+
+// Ağız 1,5 saniyeden uzun iyice açık kalırsa esneme sayar
+function esnemeBak(n, simdi) {
+  const w = $('v').videoWidth, h = $('v').videoHeight;
+  const uzaklik = (i, j) => Math.hypot((n[i].x - n[j].x) * w, (n[i].y - n[j].y) * h);
+  if (uzaklik(13, 14) / uzaklik(61, 291) < 0.6) { agizBas = null; sayildi = false; return; }
+  agizBas ??= simdi;
+  if (!sayildi && simdi - agizBas > 1500) {
+    sayildi = true;
+    $('esneme').textContent = 'Esneme: ' + ++esnemeler;
+  }
+}
+
+let yumusak = 1, esik = 0.5, kapaliMi = false, uyuyor = false, uyuma = 0, topla = null;
+const bekle = ms => new Promise(r => setTimeout(r, ms));
+
+// Kişiye göre eşik: 3 sn açık, 3 sn kapalı göz ölçer
+$('ayar').onclick = async () => {
+  $('ayar').disabled = true;
+  const olc = async yazi => {
+    $('ayar').textContent = yazi;
+    await bekle(1500);
+    topla = [];
+    await bekle(3000);
+    const d = topla.sort((a, b) => a - b); topla = null; bip();
+    return d[d.length >> 1];
+  };
+  const acik = await olc('Gözlerini AÇIK tut');
+  const kapali = await olc('Gözlerini KAPAT, bipi bekle');
+  const tamam = acik - kapali > 0.2;
+  if (tamam) esik = (acik + kapali) / 2;
+  $('ayar').textContent = tamam ? 'Ayarlandı ✓ (tekrarla)' : 'Olmadı, tekrar dene';
+  $('ayar').disabled = false;
+};
+
 async function dongu() {
   const simdi = performance.now();
   const yuz = model.detectForVideo($('v'), simdi).faceLandmarks?.[0];
@@ -87,7 +146,14 @@ async function dongu() {
   } else {
     const sag = await acikMi(yuz, 33, 133);
     const sol = await acikMi(yuz, 362, 263);
-    const kapali = (sag + sol) / 2 < 0.5;
+    const p = (sag + sol) / 2;
+    topla?.push(p);
+    // Tek karelik hatalar sayacı sıfırlamasın: yumuşatma ve iki ayrı eşik
+    yumusak = 0.5 * yumusak + 0.5 * p;
+    kapaliMi = kapaliMi ? yumusak < Math.min(esik + 0.1, 0.95) : yumusak < esik;
+    const kapali = kapaliMi;
+    yorgunluk(simdi, kapali);
+    esnemeBak(yuz, simdi);
     if (!kapali) {
       kapaliBas = null;
       $('durum').textContent = 'Uyanıksın';
@@ -98,6 +164,17 @@ async function dongu() {
       $('durum').textContent = alarm ? 'UYUDUN, UYAN!' : 'Gözler kapalı: ' + sure.toFixed(0) + ' sn';
     }
   }
+  const gecen = kapaliBas === null ? 0 : (simdi - kapaliBas) / 1000;
+  $('sayac').textContent = gecen.toFixed(1) + ' sn';
+  $('cubuk').value = Math.min(gecen / $('sure').value, 1);
+  if (topla) alarm = false;
+  if (alarm && !uyuyor) {
+    $('rapor').textContent = 'Uyuma sayısı: ' + ++uyuma;
+    const li = document.createElement('li');
+    li.textContent = new Date().toLocaleTimeString('tr-TR');
+    $('liste').prepend(li);
+  }
+  uyuyor = alarm;
   document.body.classList.toggle('alarm', alarm);
   if (alarm && simdi - sonBip > 600) { bip(); sonBip = simdi; }
   requestAnimationFrame(dongu);
