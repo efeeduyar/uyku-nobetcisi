@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Uyku nöbetçisi</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#10233f;color:#eef4ff;text-align:center;padding:16px}
+body.alarm{background:#b3261e}
+video{width:100%;max-width:480px;border-radius:16px;transform:scaleX(-1);background:#000}
+h1{font-size:1.4rem}
+#durum{font-size:1.5rem;font-weight:700;margin:12px}
+button{font-size:1.2rem;padding:14px 32px;border:0;border-radius:40px;background:#ffd166;color:#10233f}
+label{display:block;margin:16px}
+#yeniden{width:52px;height:52px;padding:0;border-radius:50%;font-size:1.6rem}
+#sayac{font-size:4rem;font-weight:800}
+progress{width:90%;max-width:420px;height:18px}
+input{width:80%;max-width:360px}
+</style>
+</head>
+<body>
+<h1>Uyku nöbetçisi</h1>
+<video id="v" playsinline muted></video>
+<div id="durum" role="status">Hazır</div>
+<div id="sayac">0.0 sn</div>
+<progress id="cubuk" max="1" value="0"></progress>
+<div id="yorgun">Yorgunluk: ölçülüyor…</div>
+<div id="esneme">Esneme: 0</div>
+<button id="btn">Kamerayı başlat</button>
+<button id="ayar" hidden>Gözüme göre ayarla</button>
+<button id="yeniden" hidden aria-label="Yeni göz için tekrar ayarla">↻</button>
+<label>Gözler <b id="sn">3</b> saniye kapalıysa alarm çal<br><input id="sure" type="range" min="2" max="30" value="3"></label>
+<h3>Göz kapatma kaydı</h3>
+<ul id="kapanislar" style="list-style:none;padding:0"></ul>
+<div id="rapor">Uyuma sayısı: 0</div>
+<ul id="liste" style="list-style:none;padding:0"></ul>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
+<script type="module">
+const $ = id => document.getElementById(id);
+const KUTUPHANE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+let model, goz, ses, kapaliBas = null, sonBip = 0;
+$('sure').oninput = e => $('sn').textContent = e.target.value;
+
+function bip() {
+  const o = ses.createOscillator();
+  o.type = 'square';
+  o.frequency.value = 900;
+  o.connect(ses.destination);
+  o.start();
+  o.stop(ses.currentTime + 0.3);
+}
+
+$('btn').onclick = async () => {
+  $('btn').disabled = true;
+  $('durum').textContent = 'Yükleniyor…';
+  ses = new (window.AudioContext || window.webkitAudioContext)();
+  ses.resume();
+  try {
+    $('v').srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+    await $('v').play();
+    const { FaceLandmarker, FilesetResolver } = await import(KUTUPHANE + '/vision_bundle.mjs');
+    model = await FaceLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(KUTUPHANE + '/wasm'), {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task' },
+      runningMode: 'VIDEO'
+    });
+    ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/';
+    goz = await ort.InferenceSession.create('goz.onnx');
+    navigator.wakeLock?.request('screen').catch(() => {});
+    $('btn').hidden = true;
+    $('ayar').hidden = false;
+    dongu();
+  } catch (e) {
+    $('durum').textContent = 'Açılamadı. Kamera iznini ve internetini kontrol edip sayfayı yenile.';
+    console.error(e);
+  }
+};
+
+const tuval = document.createElement('canvas');
+tuval.width = tuval.height = 64;
+const ciz = tuval.getContext('2d', { willReadFrequently: true });
+
+// Gözün iki köşesinden kare kesip kendi modeline sorar (1 = açık)
+async function acikMi(n, i, j) {
+  const w = $('v').videoWidth, h = $('v').videoHeight;
+  const boy = 1.5 * Math.hypot((n[i].x - n[j].x) * w, (n[i].y - n[j].y) * h);
+  ciz.drawImage($('v'), (n[i].x + n[j].x) / 2 * w - boy / 2, (n[i].y + n[j].y) / 2 * h - boy / 2, boy, boy, 0, 0, 64, 64);
+  const p = ciz.getImageData(0, 0, 64, 64).data;
+  const x = new Float32Array(4096);
+  for (let k = 0; k < 4096; k++) x[k] = (0.299 * p[4*k] + 0.587 * p[4*k+1] + 0.114 * p[4*k+2]) / 127.5 - 1;
+  const { y } = await goz.run({ x: new ort.Tensor('float32', x, [1, 1, 64, 64]) });
+  return 1 / (1 + Math.exp(-y.data[0]));
+}
+
+let kayit = [], onceki = 0, agizBas = null, sayildi = false, esnemeler = 0, sonUyari = 0;
+
+// Son 60 saniyede gözlerin kapalı kaldığı süre oranı (PERCLOS)
+function yorgunluk(simdi, kapali) {
+  const dt = Math.min(simdi - (onceki || simdi), 500);
+  onceki = simdi;
+  kayit.push([simdi, dt, kapali]);
+  while (simdi - kayit[0][0] > 60000) kayit.shift();
+  const toplam = kayit.reduce((t, k) => t + k[1], 0);
+  if (toplam < 30000) return;
+  const oran = kayit.reduce((t, k) => t + (k[2] ? k[1] : 0), 0) / toplam;
+  $('yorgun').textContent = 'Yorgunluk: %' + Math.round(oran * 100) + (oran > 0.15 ? ' (mola ver!)' : '');
+  if (oran > 0.15 && simdi - sonUyari > 30000) { bip(); sonUyari = simdi; }
+}
+
+// Ağız 1,5 saniyeden uzun iyice açık kalırsa esneme sayar
+function esnemeBak(n, simdi) {
+  const w = $('v').videoWidth, h = $('v').videoHeight;
+  const uzaklik = (i, j) => Math.hypot((n[i].x - n[j].x) * w, (n[i].y - n[j].y) * h);
+  if (uzaklik(13, 14) / uzaklik(61, 291) < 0.6) { agizBas = null; sayildi = false; return; }
+  agizBas ??= simdi;
+  if (!sayildi && simdi - agizBas > 1500) {
+    sayildi = true;
+    $('esneme').textContent = 'Esneme: ' + ++esnemeler;
+  }
+}
+
+let yumusak = 1, esik = 0.5, kapaliMi = false, uyuyor = false, uyuma = 0, topla = null;
+const bekle = ms => new Promise(r => setTimeout(r, ms));
+
+// Kişiye göre eşik: 3 sn açık, 3 sn kapalı göz ölçer
+$('yeniden').onclick = () => {
+  $('yeniden').hidden = true;
+  $('ayar').hidden = false;
+  $('ayar').textContent = 'Gözüme göre ayarla';
+  $('ayar').click();
+};
+$('ayar').onclick = async () => {
+  // Ayar bittiyse dokunuş sadece onaydır: yerine küçük tekrar butonu gelir
+  if ($('ayar').textContent === 'Ayarlandı ✓') {
+    $('ayar').hidden = true;
+    $('yeniden').hidden = false;
+    return;
+  }
+  $('ayar').disabled = true;
+  esik = 0.5; // önceki kişinin ayarını sil
+  const olc = async yazi => {
+    $('ayar').textContent = yazi;
+    await bekle(1500);
+    topla = [];
+    await bekle(3000);
+    const d = topla.sort((a, b) => a - b); topla = null; bip();
+    return d[d.length >> 1];
+  };
+  const acik = await olc('Gözlerini AÇIK tut');
+  const kapali = await olc('Gözlerini KAPAT, bipi bekle');
+  const tamam = acik - kapali > 0.2;
+  if (tamam) esik = (acik + kapali) / 2;
+  $('ayar').textContent = tamam ? 'Ayarlandı ✓' : 'Olmadı, tekrar dene';
+  $('ayar').disabled = false;
+};
+
+const kucuk = document.createElement('canvas');
+kucuk.width = 80; kucuk.height = 100;
+const kctx = kucuk.getContext('2d', { willReadFrequently: true });
+
+// Sonuca güvenilemeyecek durumları bulur; sorun yoksa null döner
+function sorunBul(n) {
+  const xs = n.map(p => p.x), ys = n.map(p => p.y);
+  const x1 = Math.min(...xs), x2 = Math.max(...xs), y1 = Math.min(...ys), y2 = Math.max(...ys);
+  if ((x2 - x1) * $('v').videoWidth < 140) return 'Yaklaş, gözlerin çok küçük';
+  kctx.drawImage($('v'), 0, 0, 80, 100);
+  const d = kctx.getImageData(0, 0, 80, 100).data;
+  let parlak = 0, yuzT = 0, yuzS = 0, tumT = 0;
+  for (let i = 0; i < 8000; i++) {
+    const g = 0.299 * d[4*i] + 0.587 * d[4*i+1] + 0.114 * d[4*i+2];
+    const x = (i % 80) / 80, y = Math.floor(i / 80) / 100;
+    tumT += g;
+    if (g > 245) parlak++;
+    if (x >= x1 && x <= x2 && y >= y1 && y <= y2) { yuzT += g; yuzS++; }
+  }
+  const yuzIsik = yuzT / yuzS;
+  if (yuzIsik < 60) return 'Çok karanlık, ışığı aç';
+  if (parlak / 8000 > 0.12) return 'Çok fazla ışık var, lambayı kadrajdan çıkar';
+  if (yuzIsik < 0.75 * tumT / 8000) return 'Işık arkandan geliyor, yüzünü ışığa dön';
+  return null;
+}
+
+let izlenen = null, sonBitis = null;
+
+// 0,5 saniyeden uzun her göz kapatmayı yazar (normal kırpmalar sayılmaz)
+function kapanisKaydet(simdi, gecerli) {
+  if (kapaliBas !== null) { izlenen = kapaliBas; return; }
+  if (izlenen === null) return;
+  const sure = (simdi - izlenen) / 1000;
+  if (gecerli && sure >= 0.5) {
+    const ara = sonBitis === null ? '' : ', öncekinden ' + Math.round((izlenen - sonBitis) / 1000) + ' sn sonra';
+    const li = document.createElement('li');
+    li.textContent = new Date(Date.now() - sure * 1000).toLocaleTimeString('tr-TR') + ': ' + sure.toFixed(1) + ' sn kapalı' + ara;
+    $('kapanislar').prepend(li);
+    sonBitis = simdi;
+  }
+  izlenen = null;
+}
+
+async function dongu() {
+  const simdi = performance.now();
+  const yuz = model.detectForVideo($('v'), simdi).faceLandmarks?.[0];
+  let alarm = false;
+  const sorun = yuz ? sorunBul(yuz) : 'Yüzün görünmüyor';
+  if (sorun) {
+    kapaliBas = null;
+    kapaliMi = false;
+    yumusak = 1;
+    onceki = 0;
+    $('durum').textContent = 'Algılayamıyorum: ' + sorun;
+  } else {
+    const sag = await acikMi(yuz, 33, 133);
+    const sol = await acikMi(yuz, 362, 263);
+    const p = (sag + sol) / 2;
+    topla?.push(p);
+    // Tek karelik hatalar sayacı sıfırlamasın: yumuşatma ve iki ayrı eşik
+    yumusak = 0.5 * yumusak + 0.5 * p;
+    kapaliMi = kapaliMi ? yumusak < Math.min(esik + 0.1, 0.95) : yumusak < esik;
+    const kapali = kapaliMi;
+    yorgunluk(simdi, kapali);
+    esnemeBak(yuz, simdi);
+    if (!kapali) {
+      kapaliBas = null;
+      $('durum').textContent = 'Uyanıksın';
+    } else {
+      kapaliBas ??= simdi;
+      const sure = (simdi - kapaliBas) / 1000;
+      alarm = sure >= $('sure').value;
+      $('durum').textContent = alarm ? 'UYUDUN, UYAN!' : sure < 0.5 ? 'Uyanıksın' : 'Gözler kapalı';
+    }
+  }
+  kapanisKaydet(simdi, !sorun && !topla);
+  const gecen = kapaliBas === null ? 0 : (simdi - kapaliBas) / 1000;
+  const gosterilen = gecen < 0.5 ? 0 : gecen; // göz kırpma sayaca yansımasın
+  $('sayac').textContent = gosterilen.toFixed(1) + ' sn';
+  $('cubuk').value = Math.min(gosterilen / $('sure').value, 1);
+  if (topla) alarm = false;
+  if (alarm && !uyuyor) {
+    $('rapor').textContent = 'Uyuma sayısı: ' + ++uyuma;
+    const li = document.createElement('li');
+    li.textContent = new Date().toLocaleTimeString('tr-TR');
+    $('liste').prepend(li);
+  }
+  uyuyor = alarm;
+  document.body.classList.toggle('alarm', alarm);
+  if (alarm && simdi - sonBip > 600) { bip(); sonBip = simdi; }
+  requestAnimationFrame(dongu);
+}
+</script>
+</body>
+</html>
